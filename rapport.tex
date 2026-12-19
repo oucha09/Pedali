@@ -1,0 +1,226 @@
+\documentclass[a4paper,11pt]{article}
+\usepackage[margin=22mm,headheight=15pt]{geometry}
+\usepackage{graphicx,xcolor,booktabs,amsmath,fancyhdr,hyperref}
+\definecolor{vert}{HTML}{006B60}
+\definecolor{bleu}{HTML}{123348}
+\pagestyle{fancy}\fancyhf{}\lhead{\textcolor{vert}{\bfseries PEDALI.MA}}\rhead{EMSI \quad Écosystème Big Data 2}\rfoot{\thepage}\lfoot{Houqqa Fatima Zahra \quad 2026--2027}
+\setlength{\parindent}{0pt}\setlength{\parskip}{7pt}
+\renewcommand{\familydefault}{\sfdefault}
+\newcommand{\titre}[1]{{\color{bleu}\LARGE\bfseries #1\par}\medskip}
+\newcommand{\sous}[1]{{\large\bfseries\color{vert}#1\par}\nopagebreak}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\fig}[2]{\begin{center}\includegraphics[width=#1\linewidth]{#2}\end{center}}
+\begin{document}
+\titre{Pedali.ma\\[4pt]Suivi des trajets et équilibre des stations}
+{\large Houqqa Fatima Zahra \quad 5\textsuperscript{e} année EMSI \quad 2026--2027}
+
+\sous{Question d'exploitation}
+Où faut-il déplacer les véhicules pour éviter qu'une station ne se vide pendant la pointe du matin ? À Casablanca, la station 042 cumule 184 départs de plus que d'arrivées entre 6 h et 10 h UTC. Un tel déficit dépasse sa capacité de 20 places. Il signale un flux persistant et justifie des passages répétés, sous réserve de vérifier le stock disponible.
+
+\sous{Périmètre du cahier des charges}
+Le projet couvre quatre villes, trois catégories de véhicules et cinq changements d'état. Le premier jalon regroupe le cluster, les RDD et Spark SQL. Le second ajoute la lecture Kafka, la reprise et les graphes. Le système opérationnel Spring Boot et PostgreSQL reste en amont. Le simulateur joue le rôle de l'émetteur et évite toute requête analytique sur la base métier.
+
+Le sujet décrit deux fichiers sans les fournir. Le générateur reconstruit 400 stations fictives et 50\,000 événements avec la graine 42. Les noms, les coordonnées, les tarifs et les comportements sont simulés. Les montants ci-dessous servent à tester la chaîne et ne représentent pas le marché marocain.
+
+\sous{Partie 1. Architecture et exécution}
+Kafka KRaft distribue les messages du sujet \code{trips} entre trois partitions. La clé identifie le trajet. MinIO héberge les événements bruts en Bronze, les enregistrements validés en Silver et les agrégats en Gold. Chaque requête conserve son propre répertoire de reprise.
+
+Dans le déploiement autonome, le Master affecte des ressources sur deux Workers de deux cœurs. Le Driver exécute le programme et planifie les stages. Son SparkContext relie l'application au gestionnaire de cluster. Les Executors réalisent les tâches sur les partitions et conservent les données mises en cache. L'interface interne 8080 est publiée sur 18080, car Airflow occupe déjà 8080 sur l'hôte.
+
+MapReduce matérialise les résultats entre travaux successifs, ce qui augmente les entrées-sorties des itérations de PageRank. Spark permet de réutiliser le graphe en mémoire. Le lancement répété de travaux batch impose aussi un délai peu adapté au suivi des bornes. Structured Streaming maintient les requêtes et l'état des fenêtres entre micro-lots.
+\newpage
+\titre{Partie 2. Recettes et durées avec les RDD}
+Le fichier JSON Lines contient 14\,675 événements \code{ENDED} avant correction. Cette première mesure conserve les répétitions afin de comparer les trois API sur les mêmes lignes. Le code convertit le prix en centimes avant la réduction pour éviter l'accumulation d'erreurs d'arrondi.
+
+\begin{center}\small
+\begin{tabular}{lrrrrr}\toprule
+Ville & Fins & CA brut (MAD) & Vélo (s) & Vélo électrique (s) & Trottinette (s)\\\midrule
+Casablanca &4\,264&81\,053,41&1\,394,1&1\,443,8&1\,413,9\\
+Marrakech &4\,251&81\,615,06&1\,451,0&1\,421,0&1\,428,1\\
+Rabat &3\,055&58\,584,77&1\,413,3&1\,427,1&1\,454,6\\
+Tanger &3\,105&58\,137,99&1\,408,5&1\,403,7&1\,368,4\\\bottomrule
+\end{tabular}\end{center}
+Pour chaque couple ville et véhicule, la réduction additionne les durées et les effectifs en une passe. La division finale donne la moyenne. La station S-CAS-042 domine les départs avec 1\,171 fins enregistrées, devant S-MAR-004 (470), S-MAR-003 (452), S-MAR-005 (436) et S-TAN-060 (238).
+
+\sous{Deux stages pour le chiffre d'affaires}
+\fig{0.77}{proofs/job0.png}
+{\small Spark UI, travail 0. Les deux tâches du premier stage lisent les partitions. Les deux suivantes regroupent les contributions par ville.}
+
+Les transformations \code{map}, \code{filter} et \code{reduceByKey} décrivent un calcul différé. Les actions \code{collect} et \code{takeOrdered} déclenchent son exécution. Le regroupement combine d'abord les valeurs localement, puis redistribue les clés entre partitions. Ce shuffle sépare les deux stages. Le lineage, visible avec \code{toDebugString()}, garde la suite des dépendances. Si une partition disparaît, Spark peut la recalculer depuis la source disponible.
+\newpage
+\titre{Partie 3. Schémas, jointure et contrôle SQL}
+Les deux fichiers utilisent des schémas explicites. Le temps de l'événement est un horodatage UTC. La durée est entière, le prix et la distance sont numériques. Pour chaque trajet terminé, la jointure associe la ville et la station de départ au quartier et à la zone. Cette double clé évite de rattacher une station à la mauvaise ville.
+
+\sous{Lecture du plan d'exécution}
+Le plan logique de \code{explain(True)} associe filtre, jointure et projections. Après résolution des types, Catalyst retire les colonnes inutiles et pousse les prédicats de non-nullité vers les lectures JSON. Le plan physique contient \code{BroadcastHashJoin} et \code{BuildRight}. Le programme demande explicitement la diffusion des 400 stations. Chaque Executor peut chercher la clé dans une petite table locale.
+
+\fig{0.63}{proofs/job4.png}
+{\small Spark UI, travail 4. Le stage de résultat s'appuie sur un stage déjà disponible. Le fichier \code{proofs/batch311.log} reprend le plan complet et les agrégats par zone.}
+
+\sous{Comparaison sur Spark 3.5.0 local, quatre cœurs}
+\begin{center}
+\begin{tabular}{lrl}\toprule
+Calcul & Temps (s) & Résultat contrôlé\\\midrule
+RDD Python &14,981 &279\,391,23 MAD\\
+DataFrame &7,821 &279\,391,23 MAD\\
+SQL &2,235 &279\,391,23 MAD\\
+UDF Python &16,856 &2\,670 courts, 6\,787 moyens, 5\,218 longs\\
+Expression native &0,931 &Même répartition\\\bottomrule
+\end{tabular}\end{center}
+Ces chronométrages successifs incluent les actions. L'ordre, le démarrage de la JVM et le cache influencent les durées. Une seule passe ne permet pas de conclure que SQL est intrinsèquement plus rapide que les DataFrames. Les deux passent par Catalyst et le moteur d'exécution Tungsten. Un RDD Python manipule des objets sans schéma relationnel. Un Dataset Scala ou Java ajoute un typage statique et des encodeurs.
+
+La version native évite les transferts vers Python et reste visible pour Catalyst. Les bornes 600 et 1\,800 secondes appartiennent à la classe moyenne. Le résultat Silver dédoublonné contient 14\,402 trajets répartis en quatre partitions de ville.
+\newpage
+\titre{Partie 4. Du message Kafka au micro-lot}
+\sous{Modèle de traitement}
+Spark traite le sujet Kafka comme une table qui croît sans fin. Chaque message contient un instant, un trajet, un utilisateur, un véhicule, une station et un statut. La conversion de \code{value} en chaîne précède \code{from_json}. Les champs d'arrivée, de prix, de distance et de durée restent nuls avant la fin du trajet. Un vélo classique n'a pas de mesure de batterie.
+
+Une requête écrit le JSON original, une ligne par message, dans Bronze. Deux sorties console permettent de suivre les nouvelles lignes et les effectifs cumulés par ville et statut. Les trois modes ont des usages différents. Le mode \code{append} émet uniquement les lignes ajoutées ou les fenêtres closes. Le mode \code{update} émet les résultats modifiés. Le mode \code{complete} réécrit tout le tableau des effectifs à chaque déclenchement.
+
+Le déclencheur demande un micro-lot toutes les dix secondes. Si un lot prend plus longtemps, le suivant attend sa fin. Le traitement continu réduit le délai pour certaines opérations simples mais ne couvre pas l'ensemble des agrégations avec état utilisées ici.
+
+\sous{Retards et doublons}
+La borne de retard vaut dix minutes. Si le plus grand temps observé atteint 08 h 30 et que le watermark a progressé jusqu'à 08 h 20, une fin de trajet horodatée 08 h 15 peut être écartée du calcul avec état. Bronze conserve le message. Cet exemple illustre la règle. La décision dépend du watermark réel du lot précédent et de l'opérateur.
+
+La clé de dédoublonnage associe le trajet et son statut. Un identifiant seul ferait disparaître les étapes successives du trajet. Sur les 50\,000 lignes historiques, on retrouve 48\,992 couples distincts. Les 273 répétitions du statut final représentent 5\,494,57 MAD. Le chiffre d'affaires corrigé atteint 273\,896,66 MAD.
+
+\begin{minipage}{.32\linewidth}
+\includegraphics[width=\linewidth]{proofs/stream0.png}
+\end{minipage}\hfill
+\begin{minipage}{.61\linewidth}
+\textbf{Extrait de la console Spark.} Les deux requêtes affichent leur propre numéro de lot. À Casablanca, le cumul des fins passe de 84 à 171 entre les lots 0 et 1. Les cinq statuts apparaissent dans la sortie complète. Le fichier \code{stream.log} conserve les autres villes et la progression des requêtes.
+\end{minipage}
+
+\sous{Limites de la simulation}
+Le producteur en direct vise 20 événements par seconde. Il rapproche les changements d'état dans le temps pour la démonstration. La durée métier simulée reste dans le champ dédié. Le rejeu accéléré fait progresser l'heure des événements plus vite que l'horloge réelle afin de fermer les fenêtres pendant la soutenance. Ces deux modes répondent à des objectifs distincts.
+\newpage
+\titre{Partie 5. Indicateurs et reprise}
+\sous{Trois fenêtres pour trois décisions}
+Toutes les dix minutes, la table Delta Gold regroupe les fins de trajet par ville. Elle fournit le nombre de trajets, la somme des prix en MAD et la durée moyenne en secondes. En mode ajout, il faut que le watermark dépasse la fin de la fenêtre pour que le résultat devienne visible.
+
+Une deuxième requête décale une fenêtre de dix minutes par pas de cinq minutes. Elle calcule la part des événements de panne et celle des annulations parmi tous les événements propres. Ces proportions dépendent du nombre de changements d'état par trajet. Les additionner entre fenêtres compterait deux fois certains événements.
+
+La troisième regroupe les fins de trajet d'un même utilisateur avant cinq minutes d'inactivité. Elle soustrait le délai de clôture à la longueur de la fenêtre. Une session avec une seule fin a donc une amplitude nulle. Cette mesure décrit l'espacement des fins observées, sans estimer le temps passé en selle.
+
+\sous{Exemple de fenêtre clôturée}
+Dans le rejeu, la fenêtre du 14 novembre de 23 h 50 à minuit UTC associe Marrakech à deux trajets, 66,11 MAD et 2\,588 secondes en moyenne. Pour Rabat, les deux trajets totalisent 38,59 MAD et durent en moyenne 1\,441,5 secondes. Les retards simulés expliquent la présence de lignes datées de la veille.
+
+\sous{Conditions de reprise}
+Le checkpoint de chaque requête mémorise les offsets ou fichiers traités, les validations et l'état des opérateurs. Au redémarrage avec le même chemin, Spark reprend depuis le dernier lot validé. Kafka doit encore conserver les messages. La commande de description des groupes renseigne les offsets validés auprès du courtier. Structured Streaming suit sa progression dans ses checkpoints et peut ne publier aucun offset de groupe exploitable.
+
+Chaque écriture Delta associe une identité de requête au numéro du lot. Si le Driver rejoue le même lot après une panne, le journal transactionnel permet d'éviter une seconde validation. Les sorties fichiers s'appuient sur leur journal de métadonnées. Une console peut réimprimer des lignes et ne fournit pas cette garantie. Les sorties indépendantes ne partagent aucune transaction globale.
+
+\sous{Protocole de contrôle}
+Relever les offsets par partition, les volumes Bronze et Silver et la version Delta. Suspendre les requêtes pendant deux minutes en gardant le producteur actif. Relancer avec les mêmes checkpoints, attendre le rattrapage et rapprocher les nouveaux offsets des volumes. Comparer les clés Silver distinctes au nombre de lignes et examiner séparément les rejets tardifs. Comparer uniquement les fenêtres closes.
+
+Avec \code{dropDuplicates} sur deux colonnes sans l'horodatage dans la clé, la rétention de l'état peut croître. Pour une exploitation longue, évaluer la variante \code{dropDuplicatesWithinWatermark} de Spark 3.5 et le risque de réadmettre un doublon très tardif.
+\newpage
+\titre{Partie 6. Des trajets au réseau orienté}
+\sous{Modèle commun aux deux bibliothèques}
+Chaque station possède une clé texte \code{id}, un identifiant numérique unique \code{vid} de type Long, une ville, une zone, un quartier, une capacité et des coordonnées. Le tri des clés fournit une numérotation reproductible pour ce référentiel fixe. Un changement du référentiel nécessiterait de conserver une table de correspondance stable.
+
+Une arête TRIP associe une origine \code{src}, une destination \code{dst}, une ville et une période. Les attributs \code{n}, \code{seconds} et \code{km} représentent le volume, la durée moyenne et la distance moyenne. Le matin couvre 6 h à 10 h et le soir 16 h à 21 h UTC, borne supérieure exclue. Les autres heures forment la période hors pointe, y compris la nuit.
+
+Les deux semi-jointures sur les extrémités ne détectent aucune arête orpheline. Le traitement isole 113 retours à la station de départ. Les 14\,289 déplacements restants donnent 9\,892 arêtes après regroupement par direction et période.
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+Ville & Sommets & Arêtes & Trajets hors boucles simples\\\midrule
+Casablanca &100&2\,497&4\,151\\
+Marrakech &100&2\,417&4\,144\\
+Rabat &100&2\,463&2\,967\\
+Tanger &100&2\,515&3\,027\\\bottomrule
+\end{tabular}
+\end{center}
+\sous{GraphFrames retrouve les motifs injectés}
+\begin{minipage}{.47\linewidth}
+\includegraphics[width=\linewidth]{reseau.png}
+\end{minipage}\hfill
+\begin{minipage}{.48\linewidth}
+À Marrakech, la recherche de cycles avec \code{find()} identifie les stations 003, 004 et 005. Hors pointe, elles enregistrent respectivement 230, 265 et 248 trajets sur les trois arcs successifs. La figure représente les 100 stations avec une disposition schématique. La surface suit le PageRank et la largeur des flèches le volume total.
+
+Le minimum de 230 décrit le tronçon le moins fréquenté. Il ne prouve pas que 230 usagers ont effectué le circuit entier.
+\end{minipage}
+
+À Casablanca, 175 trajets vont de 010 vers 060 le matin et 181 empruntent le sens inverse le soir. Le contrôle indépendant confirme l'inversion dans les quatre villes. Les motifs complets et les corridors d'au moins 50 trajets figurent dans les exports Parquet.
+\newpage
+\titre{Centralité et décisions de rééquilibrage}
+\sous{GraphX et GraphFrames sur les mêmes arêtes}
+GraphFrames expose des DataFrames et facilite les motifs et les jointures métier. GraphX construit un graphe de RDD en Scala. Les deux traitements effectuent dix itérations de PageRank avec une probabilité de réinitialisation de 0,15. Chaque liaison et période compte une fois. Les volumes interviennent séparément dans les soldes.
+
+Les degrés concordent dans les quatre villes, chacune formant une composante. L'écart maximal de PageRank reste inférieur à $10^{-15}$. S-CAS-001 arrive en tête avec un score de 1,633 et un degré de 65. Ce score reflète les liaisons entrantes et la centralité des origines. Il n'indique pas directement un manque de véhicules.
+
+Le calcul des degrés et du classement avec affichage a pris 18,34 s pour GraphFrames et 13,59 s pour GraphX. Les caches et les travaux préparatoires diffèrent. Ces temps ne permettent pas de classer les deux API pour toutes les charges.
+
+GraphX calcule également les composantes connexes et les distances en nombre d'arêtes vers les stations 000 et 001 de chaque ville. Une distance absente indique qu'aucun chemin dirigé ne rejoint la référence. Ces distances ne mesurent ni les kilomètres routiers ni le temps de parcours d'un camion.
+
+\sous{Qui faut-il réapprovisionner ?}
+Pour chaque station $i$ et période $p$, le solde pondéré vaut
+\[
+ S_{i,p}=\sum_j n_{ji,p}-\sum_j n_{ij,p},\qquad R_{i,p}=S_{i,p}/C_i.
+\]
+La capacité $C_i$ sert à comparer des stations de tailles différentes. Un ratio inférieur ou égal à $-0{,}30$ indique un besoin. À partir de $+0{,}30$, la station peut fournir des véhicules. Une station devient prioritaire lorsque son PageRank atteint 1,2 ou qu'un de ses corridors atteint 50 trajets sur la période. Ces seuils représentent des hypothèses de démonstration.
+
+\begin{center}
+\begin{tabular}{lrrrl}\toprule
+Casablanca & Matin & Hors pointe & Soir & Action le matin\\\midrule
+042 & $-184$ & $-728$ & $-240$ & Réapprovisionner\\
+000 & $+178$ & $+706$ & $+234$ & Délester\\
+010 & $-173$ & $-3$ & $+180$ & Réapprovisionner\\
+060 & $+173$ & $+4$ & $-189$ & Délester\\\bottomrule
+\end{tabular}
+\end{center}
+Le matin, envisager les transferts de 000 vers 042 et de 060 vers 010. Le soir, le deuxième trajet s'inverse. L'algorithme plafonne chaque quantité par la capacité et rapproche les surplus des besoins de la même ville sans compter deux fois une unité. Le solde cumulé dépasse parfois la capacité physique. Il faut vérifier les stocks, les bornes libres et les contraintes du camion avant un déplacement.
+
+Les 479 signalements distincts du véhicule V-EB-0931 justifient une inspection. Cette concentration résulte du scénario injecté. Elle ne permet pas de généraliser le risque à tous les vélos électriques.
+\newpage
+\titre{Mesures de bout en bout et reproductibilité}
+\sous{Rejeu sur Kafka et MinIO}
+Le test combine Spark 3.5.0 local à quatre cœurs sous Windows, Python 3.11, Hadoop 3.3.4, Java 17, Kafka 3.8.1 sous Docker et MinIO. Les trois partitions reçoivent 3\,600 messages accélérés. Les offsets de fin du premier passage valent 1\,225, 1\,171 et 1\,204, soit 3\,600 au total.
+
+\begin{center}
+\begin{tabular}{rrrrr}\toprule
+Lot Silver & Entrées & Durée (s) & Événements/s & Rejets tardifs\\\midrule
+0 &899&31,520&28,52&0\\
+1 &898&14,136&63,53&0\\
+2 &898&25,053&35,84&44\\
+3 &899&22,788&39,45&49\\
+4 &6&23,757&0,25&3\\\bottomrule
+\end{tabular}
+\end{center}
+Le lot 2 applique une borne à 00 h 43 min 51,7 s UTC et écarte 44 lignes. Un événement à 00 h 38 min 51,7 s se situerait quinze minutes derrière le maximum précédent. Le décalage simulé entre réservation et fin explique aussi une partie des rejets. Le temps de traitement d'un lot dépasse souvent les dix secondes demandées. Il mesure la durée de calcul et d'écriture, sans inclure toute l'attente de l'usager.
+
+\sous{Essai d'arrêt et de reprise}
+Après l'arrêt, le producteur a envoyé 2\,400 messages supplémentaires en 141,6 secondes, soit environ 17 événements par seconde. Les offsets ont progressé jusqu'à 2\,033, 1\,954 et 2\,013. La commande de description des groupes ne liste aucun offset de groupe. Les checkpoints et le marqueur de validation du lot 5 confirment la reprise.
+
+Bronze passe de 3\,600 à 6\,000 lignes. Silver passe de 3\,504 à 5\,871 lignes, toutes de clés distinctes. Les 33 répétitions et les 96 rejets tardifs expliquent entièrement l'écart. Les six versions Delta de 0 à 5 contiennent 49 couples ville--fenêtre distincts. Le contrôle PyArrow rejoint les comptages Spark.
+
+Le premier rejeu a modifié les identifiants des doublons. La version corrigée préserve les clés originales. Ces mesures concernent donc l'essai initial. Le producteur direct a bien généré les 33 doublons.
+
+\sous{Versions et pièces de contrôle}
+L'image cible utilise Spark 3.5.3, Scala 2.12, GraphFrames 0.10.0 et Delta 3.2.1. Le script \code{deps.py} récupère les connecteurs JVM compatibles avec Spark 3 et Scala 2.12. L'image installe aussi le paquet Python \code{graphframes-py}. La commande \code{spark-shell -i GraphX.scala} lit les mêmes tables que GraphFrames. La lecture Delta a nécessité de passer de Spark 3.5.0 à 3.5.3. L'image Jupyter intégrée reste à valider.
+
+Les journaux et les captures figurent dans le dossier \code{proofs}. Les résultats du graphe sont répartis par type et par ville. Le tableau de bord local permet de changer la période et d'examiner les stations prioritaires.
+
+{\small Source du périmètre et des scénarios : sujet pédagogique \emph{Projet Pedali}, EMSI, Écosystème Big Data 2, année 2026--2027, pages 2 à 7. Les mesures proviennent du jeu simulé et des journaux joints.}
+\newpage
+\titre{Annexe. Captures de contrôle}
+\sous{Cluster Spark autonome}
+\fig{.65}{proofs/master.png}
+Le Master a enregistré deux Workers de deux cœurs. Le test distribué sur Spark 3.5.3 a compté les 50\,000 lignes de contrôle. À l'initialisation, \code{defaultParallelism} affichait 2 pour cette application. La capture montre les quatre cœurs offerts par le cluster.
+
+\sous{Motif GraphFrames et classement GraphX}
+\begin{minipage}[t]{.52\linewidth}
+\includegraphics[width=\linewidth]{proofs/graphframes44.png}
+
+{\small GraphFrames retrouve le circuit de Marrakech le matin, hors pointe et le soir.}
+\end{minipage}\hfill
+\begin{minipage}[t]{.43\linewidth}
+\includegraphics[width=\linewidth]{proofs/graphx3.png}
+
+{\small GraphX calcule les degrés et le PageRank de chaque station.}
+\end{minipage}
+
+\sous{Contrôle des écarts}
+\fig{.75}{proofs/graphx17.png}
+{\small Extraits des sorties texte d'exécution. Les colonnes montrent la ville, le nombre de composantes, l'écart maximal de PageRank et celui des degrés.}
+\end{document}

@@ -1,0 +1,1 @@
+kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --all-groups --timeout 120000 / retour 0
