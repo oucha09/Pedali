@@ -92,4 +92,4 @@ L'essai accéléré d'origine a produit 3 600 clés distinctes. Le rejeu ajoutai
 
 Le script audit.py est un contrôle indépendant spécifique aux numéros de lot et versions du rejeu enregistré. Il utilise PyArrow avec le port local de MinIO. Il ne doit pas être lancé tel quel sur une autre série de checkpoints. L'option --publish-local copie uniquement les Parquet historiques manquants. Le fichier history.log contient le résultat de DESCRIBE HISTORY sous Spark 3.5.0. La lecture des données Delta nécessite la version Spark 3.5.3 prévue dans l'image du projet.
 
-La publication sur GitHub ou GitLab et le dépôt sur la plateforme pédagogique ne sont pas effectués.
+Dépôt GitHub privé du projet : https://github.com/oucha09/Pedali. Le dépôt sur la plateforme pédagogique reste à effectuer.
